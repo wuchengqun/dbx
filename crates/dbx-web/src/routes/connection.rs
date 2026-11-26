@@ -8,7 +8,8 @@ use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
 use dbx_core::connection::{
-    connection_configs_pool_equivalent, connection_configs_session_credentials_compatible, AppState, PoolKind,
+    connection_configs_pool_equivalent, connection_configs_session_credentials_compatible, connection_url_for_endpoint,
+    AppState, PoolKind,
 };
 use dbx_core::models::connection::{
     ConnectionConfig, ConnectionIdleClosedEvent, ConnectionLivenessMessage, ConnectionResponse, ConnectionTestResult,
@@ -477,10 +478,11 @@ pub async fn test_connection(
     Json(body): Json<ConnectRequest>,
 ) -> Result<Json<String>, AppError> {
     let config = state.resolve_connection_credentials(body.config).await?;
+    let db_type = config.db_type;
     run_temporary_connection_test(&state.app, config, false)
         .await
         .map(|result| Json(result.message))
-        .map_err(AppError::from)
+        .map_err(|error| connection_open_error(db_type, error))
 }
 
 pub async fn test_connection_with_info(
@@ -488,7 +490,11 @@ pub async fn test_connection_with_info(
     Json(body): Json<ConnectRequest>,
 ) -> Result<Json<ConnectionTestResult>, AppError> {
     let config = state.resolve_connection_credentials(body.config).await?;
-    run_temporary_connection_test(&state.app, config, true).await.map(Json).map_err(AppError::from)
+    let db_type = config.db_type;
+    run_temporary_connection_test(&state.app, config, true)
+        .await
+        .map(Json)
+        .map_err(|error| connection_open_error(db_type, error))
 }
 
 pub async fn connection_parameters(
@@ -505,6 +511,49 @@ pub async fn test_ssh_tunnel(
 ) -> Result<Json<String>, AppError> {
     let config = state.resolve_connection_credentials(body.config).await?;
     state.app.test_connection_ssh_tunnel(&config.canonicalized()).await.map(Json).map_err(AppError::from)
+}
+
+const MYSQL_PASSWORD_EXPIRED: &str = "DBX_MYSQL_PASSWORD_EXPIRED";
+
+fn connection_open_error(db_type: DatabaseType, error: String) -> AppError {
+    if db_type == DatabaseType::Mysql && dbx_core::db::mysql::is_expired_password_error(&error) {
+        return AppError::conflict(MYSQL_PASSWORD_EXPIRED);
+    }
+    AppError::from(error)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetExpiredMysqlPasswordRequest {
+    config: ConnectionConfig,
+    new_password: String,
+}
+
+pub async fn reset_expired_mysql_password(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<ResetExpiredMysqlPasswordRequest>,
+) -> Result<axum::http::StatusCode, AppError> {
+    if state.demo_mode {
+        return Err(AppError::forbidden("MySQL password reset is disabled in demo mode"));
+    }
+    if body.config.db_type != DatabaseType::Mysql || body.new_password.is_empty() || body.new_password.contains('\0') {
+        return Err(AppError::bad_request("Invalid MySQL password reset request"));
+    }
+    let app = &state.app;
+    let mut config = state.resolve_connection_credentials(body.config).await?.canonicalized();
+    let original = config.clone();
+    app.apply_session_credential(&original, &mut config, &original.id);
+    let temp_id = format!("{TEST_PROBE_ID_PREFIX}{}", uuid::Uuid::new_v4());
+    let prepared = app.connection_endpoint_attempt(&temp_id, &config).await.map_err(AppError::from)?;
+    let result = async {
+        let endpoint = prepared.endpoint?;
+        let url = connection_url_for_endpoint(&config, &endpoint.host, endpoint.port);
+        let timeout = std::time::Duration::from_secs(config.effective_connect_timeout_secs());
+        dbx_core::db::mysql::reset_expired_password(&url, Some(&config.ca_cert_path), timeout, &body.new_password).await
+    }
+    .await;
+    app.reset_connection_transport_if_current(&temp_id, &prepared.stamp).await;
+    result.map(|()| axum::http::StatusCode::NO_CONTENT).map_err(AppError::bad_request)
 }
 
 pub async fn connect_db(
@@ -610,7 +659,7 @@ pub async fn connect_db(
                         // 连接失败：仅回滚本次请求刚写入的会话凭据，避免前端误判"已记住密码"而用
                         // 失败密码免弹窗重试；无密码重连复用的既有凭据不受瞬时失败影响。
                         rollback_session_credential_writes(app, &session_credential_writes);
-                        return Err(AppError::from(error));
+                        return Err(connection_open_error(config.db_type, error));
                     }
                 };
             if let Err(error) = sync_mongo_legacy_driver_fallback(&state, &config, &receipt).await {

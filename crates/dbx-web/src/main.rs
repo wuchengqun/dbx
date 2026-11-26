@@ -706,6 +706,7 @@ async fn serve() -> Result<(), String> {
         .route("/connection/parameters", post(routes::connection::connection_parameters))
         .route("/connection/test-ssh-tunnel", post(routes::connection::test_ssh_tunnel))
         .route("/connection/connect", post(routes::connection::connect_db))
+        .route("/connection/mysql/reset-expired-password", post(routes::connection::reset_expired_mysql_password))
         .route("/connection/database-info", post(routes::connection::connected_database_info))
         .route("/connection/database-info/save", post(routes::connection::save_connection_database_info))
         .route("/connection/write-unlock", post(routes::connection::unlock_connection_writes))

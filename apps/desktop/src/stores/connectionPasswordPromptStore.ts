@@ -4,6 +4,7 @@ import { defineStore } from "pinia";
 export interface ConnectionPasswordPromptRequest {
   connectionId: string;
   connectionName: string;
+  resetExpiredPassword?: (newPassword: string) => Promise<void>;
 }
 
 export interface ConnectionPasswordPromptResult {

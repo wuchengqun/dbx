@@ -596,6 +596,10 @@ export async function salesforceCurrentUser(connectionId: string): Promise<Sales
   return get(`/api/salesforce/current-user?${qs({ connection_id: connectionId })}`);
 }
 
+export async function resetExpiredMysqlPassword(config: ConnectionConfig, newPassword: string): Promise<void> {
+  return post("/api/connection/mysql/reset-expired-password", { config, newPassword });
+}
+
 export async function connectDb(config: ConnectionConfig, clientAttempt?: number): Promise<string> {
   return post("/api/connection/connect", { config, clientAttempt });
 }

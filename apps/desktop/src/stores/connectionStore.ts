@@ -132,6 +132,7 @@ import { mergeSqlObjectNavigationType, sqlObjectNavigationTypeFromTableType } fr
 import * as api from "@/lib/backend/api";
 import { oracleDatabaseLinksFromResult, oracleDatabaseLinksSql, supportsOracleDatabaseLinks } from "@/lib/database/oracleDatabaseLinks";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
+import { isExpiredMysqlPassword, promptExpiredMysqlPassword } from "@/lib/connection/mysqlExpiredPassword";
 import { shouldStartSidebarLayoutAutoSync } from "@/lib/sidebar/sidebarLayoutAutoSync";
 import { useTunnelProfileStore } from "@/stores/tunnelProfileStore";
 import { connectionIsDorisFamilyCatalogCapable, isInternalDorisCatalog, isSchemaAware, normalizeSidebarObjectKind, schemaNodeHasLoadableName, shouldShowDorisCatalogTree, sidebarObjectKindsForDatabase, supportsPackageMemberExpansion, usesTreeSchemaMode } from "@/lib/database/databaseCapabilities";
@@ -5734,18 +5735,41 @@ export const useConnectionStore = defineStore("connection", () => {
     return connectionConfigFingerprint(nextConnections[index]!);
   }
 
-  async function connectDbWithPasswordRetry(config: ConnectionConfig, localAttempt: number): Promise<{ config: ConnectionConfig; id: string; rememberPassword: boolean }> {
+  async function connectDbWithPasswordRetry(config: ConnectionConfig, localAttempt: number, expectedConfigFingerprint: string, allowExpiredPasswordPrompt = true): Promise<{ config: ConnectionConfig; id: string; rememberPassword: boolean }> {
+    let rememberPassword = false;
+    const connect = () => withConnectionAttemptTimeout(api.connectDb(config, localAttempt), config);
     try {
-      const id = await withConnectionAttemptTimeout(api.connectDb(config, localAttempt), config);
-      return { config, id, rememberPassword: false };
+      let id: string;
+      try {
+        id = await connect();
+      } catch (error) {
+        const message = connectionErrorMessage(error);
+        if (!isMysqlMissingPasswordFailure(config, message) && !isSqliteMissingEncryptionPasswordFailure(config, message)) throw error;
+        const prompted = await ensureConnectionPassword(config, true);
+        config = prompted.config;
+        rememberPassword = prompted.rememberPassword;
+        ensureLocalConnectionAttemptActive(config.id, localAttempt);
+        id = await connect();
+      }
+      return { config, id, rememberPassword };
     } catch (error) {
-      const message = connectionErrorMessage(error);
-      if (!isMysqlMissingPasswordFailure(config, message) && !isSqliteMissingEncryptionPasswordFailure(config, message)) throw error;
-      const prompted = await ensureConnectionPassword(config, true);
-      config = prompted.config;
-      ensureLocalConnectionAttemptActive(config.id, localAttempt);
-      const id = await withConnectionAttemptTimeout(api.connectDb(config, localAttempt), config);
-      return { config, id, rememberPassword: prompted.rememberPassword };
+      if (!allowExpiredPasswordPrompt || !isExpiredMysqlPassword(config, error)) throw error;
+      const ensureCurrent = () => ensureLocalConnectionAttemptActive(config.id, localAttempt);
+      const password = await promptExpiredMysqlPassword(config, ensureCurrent);
+      ensureCurrent();
+      if (password === undefined) throw new Error(CONNECTION_ATTEMPT_CANCELLED_MESSAGE);
+      config = { ...config, password };
+      rememberPassword ||= config.save_password !== false;
+      try {
+        const id = await connect();
+        return { config, id, rememberPassword };
+      } catch (error) {
+        if (isCancelledConnectionAttempt(error) || isSupersededConnectionAttempt(error)) throw error;
+        // The server has already changed the password even if the normal connection fails.
+        // Keep saved credentials usable on the next attempt if this profile is still current.
+        await persistRememberedConnectionPassword(config, rememberPassword, expectedConfigFingerprint, localAttempt).catch(() => undefined);
+        throw new Error(i18n.global.t("connection.expiredMysqlPasswordReconnectFailed", { message: connectionErrorMessage(error) }));
+      }
     }
   }
 
@@ -5776,7 +5800,7 @@ export const useConnectionStore = defineStore("connection", () => {
         await ensureSqlServerLegacyCompatibilityComponentInstalled(config);
       }
       ensureLocalConnectionAttemptActive(config.id, localAttempt);
-      const connection = await connectDbWithPasswordRetry(config, localAttempt);
+      const connection = await connectDbWithPasswordRetry(config, localAttempt, expectedConfigFingerprint);
       config = connection.config;
       rememberPassword ||= connection.rememberPassword;
       const id = connection.id;
@@ -6302,7 +6326,7 @@ export const useConnectionStore = defineStore("connection", () => {
         await ensureSqlServerLegacyCompatibilityComponentInstalled(config);
       }
       ensureLocalConnectionAttemptActive(connectionId, localAttempt);
-      const connection = await connectDbWithPasswordRetry(config, localAttempt);
+      const connection = await connectDbWithPasswordRetry(config, localAttempt, expectedConfigFingerprint, !options.passive && options.allowPasswordPrompt !== false);
       config = connection.config;
       rememberPassword ||= connection.rememberPassword;
       const id = connection.id;

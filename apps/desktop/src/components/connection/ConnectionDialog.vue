@@ -81,6 +81,7 @@ import {
 } from "@/lib/plugins/frontendPlugin";
 import type { PluginCenterFocus } from "@/lib/plugins/pluginCenterNavigation";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
+import { isExpiredMysqlPassword, promptExpiredMysqlPassword } from "@/lib/connection/mysqlExpiredPassword";
 import { isWindows } from "@/lib/backend/platform";
 import { applyMeilisearchBasePathToExternalConfig, applyParsedConnectionUrl, externalBasePath, normalizeBasePath, normalizeMongoConnectionString, parseConnectionUrl } from "@/lib/connection/connectionUrl";
 import { hasGbase8cConnectionDatabase } from "@/lib/connection/gbase8cDatabase";
@@ -4790,7 +4791,20 @@ async function testConnection() {
     await ensureRequiredGaussdbMJdbcRuntime(config);
     await ensureRequiredJdbcxDriverInstalled(config);
     await ensureRequiredJdbcProductRuntimeInstalled(config);
-    const result = await testConnectionWithTimeout(config, runId);
+    let result: ConnectionTestResult;
+    try {
+      result = await testConnectionWithTimeout(config, runId);
+    } catch (error) {
+      if (runId !== testRunId) return;
+      if (!isExpiredMysqlPassword(config, error)) throw error;
+      const password = await promptExpiredMysqlPassword(config, () => {
+        if (runId !== testRunId) throw new Error(t("connection.promptPasswordCancel"));
+      });
+      if (runId !== testRunId || password === undefined) return;
+      form.value.password = password;
+      config = { ...config, password };
+      result = await testConnectionWithTimeout(config, runId);
+    }
     if (runId !== testRunId) return;
     let successfulConfig = config;
     if (config.db_type === "mongodb" && /legacy driver/i.test(result.message)) {

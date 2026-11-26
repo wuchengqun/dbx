@@ -2,6 +2,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionConfig } from "@/types/database";
 import { CONNECTION_PASSWORD_REQUIRED_MESSAGE } from "@/stores/connectionStore";
+import type { ConnectionPasswordPromptRequest } from "@/stores/connectionPasswordPromptStore";
 
 function installLocalStorage() {
   const data = new Map<string, string>();
@@ -78,6 +79,47 @@ describe("connectionStore save_password opt-out", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it.each([true, false])("reconnects after rotating an expired Web MySQL password with save_password=%s", async (savePassword) => {
+    const config = postgresConnection({ db_type: "mysql", username: "mysql_user", password: "old", save_password: savePassword });
+    const connectDb = vi.fn().mockRejectedValueOnce(new Error("DBX_MYSQL_PASSWORD_EXPIRED")).mockResolvedValue(config.id);
+    const saveConnections = vi.fn().mockResolvedValue(undefined);
+    const resetExpiredMysqlPassword = vi.fn().mockResolvedValue(undefined);
+    installApiMocks({ connectDb, saveConnections });
+    installPasswordPromptMock();
+    vi.doMock("@/lib/backend/http", () => ({ resetExpiredMysqlPassword }));
+    try {
+      requestPassword.mockImplementation(async (request: ConnectionPasswordPromptRequest) => {
+        await request.resetExpiredPassword!("replacement");
+        return { password: "replacement", rememberPassword: false };
+      });
+      const { useConnectionStore } = await import("@/stores/connectionStore");
+      const store = useConnectionStore();
+      store.connections = [config];
+      await store.connect(config);
+      expect(resetExpiredMysqlPassword).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ password: "old" }), "replacement");
+      expect(connectDb).toHaveBeenCalledTimes(2);
+      expect(connectDb.mock.calls[1]?.[0]).toMatchObject({ password: "replacement", save_password: savePassword });
+      if (savePassword) {
+        expect(saveConnections).toHaveBeenCalledWith([expect.objectContaining({ password: "replacement" })]);
+      } else {
+        expect(saveConnections).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.doUnmock("@/lib/backend/http");
+    }
+  });
+
+  it("does not open the password change dialog on a passive MySQL reconnect", async () => {
+    const config = postgresConnection({ db_type: "mysql", password: "old", save_password: true });
+    installApiMocks({ connectDb: vi.fn().mockRejectedValue(new Error("DBX_MYSQL_PASSWORD_EXPIRED")) });
+    installPasswordPromptMock();
+    const { useConnectionStore } = await import("@/stores/connectionStore");
+    const store = useConnectionStore();
+    store.connections = [config];
+    await expect(store.ensureConnected(config.id, { passive: true })).rejects.toThrow("DBX_MYSQL_PASSWORD_EXPIRED");
+    expect(requestPassword).not.toHaveBeenCalled();
   });
 
   it.each(["connect", "ensureConnected"] as const)("installs late OceanBase mode after %s finishes without saving the prompted password", async (entry) => {
