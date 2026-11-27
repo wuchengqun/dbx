@@ -1,7 +1,10 @@
-# syntax=docker/dockerfile:1
+# Use BuildKit's bundled Dockerfile frontend to avoid pulling a syntax image.
+# DDN publishes separate tags for amd64 and arm64.
 
 # Stage 1: Build frontend (native, no emulation)
-FROM --platform=$BUILDPLATFORM node:22-slim AS frontend
+FROM --platform=$BUILDPLATFORM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/node:22-slim AS node-amd64
+FROM --platform=$BUILDPLATFORM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/node:22-slim-linuxarm64 AS node-arm64
+FROM --platform=$BUILDPLATFORM node-${BUILDARCH} AS frontend
 WORKDIR /app
 RUN npm i -g pnpm
 # Keep the workspace package available because Vite resolves it directly from source.
@@ -19,7 +22,9 @@ COPY crates/dbx-core/assets/database-drivers.manifest.json crates/dbx-core/asset
 RUN pnpm build
 
 # Stage 2: Cross-compile Rust backend for the requested platform (native, no emulation)
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS backend
+FROM --platform=$BUILDPLATFORM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/rust:1.97.1-bookworm AS rust-amd64
+FROM --platform=$BUILDPLATFORM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/rust:1.97.1-bookworm-linuxarm64 AS rust-arm64
+FROM --platform=$BUILDPLATFORM rust-${BUILDARCH} AS backend
 ARG TARGETARCH
 WORKDIR /app
 RUN dpkg --add-architecture arm64 \
@@ -118,7 +123,9 @@ RUN case "$TARGETARCH" in \
     cp "/app/target/$rust_target/release/dbx-web" "/out/linux/$TARGETARCH/"
 
 # Stage 3: Final image
-FROM debian:bookworm-slim
+FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/debian:bookworm-slim AS debian-amd64
+FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/debian:bookworm-slim-linuxarm64 AS debian-arm64
+FROM debian-${TARGETARCH}
 ARG TARGETPLATFORM
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
