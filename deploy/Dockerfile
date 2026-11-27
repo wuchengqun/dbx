@@ -1,5 +1,6 @@
 # Use BuildKit's bundled Dockerfile frontend to avoid pulling a syntax image.
 # DDN publishes separate tags for amd64 and arm64.
+ARG DEBIAN_MIRROR=https://mirrors.huaweicloud.com
 
 # Stage 1: Build frontend (native, no emulation)
 FROM --platform=$BUILDPLATFORM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/node:22-slim AS node-amd64
@@ -24,11 +25,15 @@ RUN pnpm build
 # Stage 2: Cross-compile Rust backend for the requested platform (native, no emulation)
 FROM --platform=$BUILDPLATFORM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/rust:1.97.1-bookworm AS rust-amd64
 FROM --platform=$BUILDPLATFORM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/rust:1.97.1-bookworm-linuxarm64 AS rust-arm64
-FROM --platform=$BUILDPLATFORM rust-${BUILDARCH} AS backend
+FROM --platform=$BUILDPLATFORM rust-${BUILDARCH} AS rust-base
+FROM --platform=$BUILDPLATFORM rust-base AS backend
 ARG TARGETARCH
+ARG DEBIAN_MIRROR
 WORKDIR /app
 RUN dpkg --add-architecture arm64 \
-    && apt-get update && apt-get install -y --no-install-recommends \
+    && sed -Ei "s|^URIs: https?://deb\.debian\.org/|URIs: ${DEBIAN_MIRROR%/}/|" /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
     build-essential cmake pkg-config perl python3-pip gcc-aarch64-linux-gnu \
     libfontconfig-dev:arm64 libfreetype-dev:arm64 \
     && pip3 install --break-system-packages ziglang \
@@ -127,7 +132,12 @@ FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/debian:bookworm-
 FROM swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/debian:bookworm-slim-linuxarm64 AS debian-arm64
 FROM debian-${TARGETARCH}
 ARG TARGETPLATFORM
-RUN apt-get update && apt-get install -y --no-install-recommends \
+ARG DEBIAN_MIRROR
+# Debian slim needs a CA bundle for the first HTTPS APT update.
+COPY --from=rust-base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN sed -Ei "s|^URIs: https?://deb\.debian\.org/|URIs: ${DEBIAN_MIRROR%/}/|" /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
     ca-certificates \
     fontconfig \
     fonts-dejavu-core \
